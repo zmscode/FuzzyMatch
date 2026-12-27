@@ -47,14 +47,15 @@ internal struct CandidateStorage: Sendable {
     /// from outside would trigger an overlapping-access error on the struct).
     @inlinable
     func withReadBuffers<R>(
+        from start: Int = 0,
         length: Int,
         _ body: (UnsafeBufferPointer<UInt8>, UnsafeBufferPointer<Int32>) -> R
     ) -> R {
         bytes.withUnsafeBufferPointer { bytesPtr in
             bonus.withUnsafeBufferPointer { bonusPtr in
                 body(
-                    UnsafeBufferPointer(rebasing: bytesPtr[0..<length]),
-                    UnsafeBufferPointer(rebasing: bonusPtr[0..<length])
+                    UnsafeBufferPointer(rebasing: bytesPtr[start..<(start + length)]),
+                    UnsafeBufferPointer(rebasing: bonusPtr[start..<(start + length)])
                 )
             }
         }
@@ -198,11 +199,19 @@ internal struct SmithWatermanState: Sendable {
     /// Width of each row in the flat buffer.
     @usableFromInline var queryCapacity: Int
 
+    /// For short candidates: a bitmask for each of the query's bytes.
+    @usableFromInline var places: [UInt64]
+
+    /// For short candidates: the match and bonus rows for one of the query's bytes and for the one
+    /// before it, each 64 wide.
+    @usableFromInline var shortRows = [Int32](repeating: 0, count: 64 * 4)
+
     /// Creates Smith-Waterman state with the specified initial capacity.
     @usableFromInline
     init(maxQueryLength: Int = 64) {
         self.queryCapacity = maxQueryLength
         self.buffer = [Int32](repeating: 0, count: maxQueryLength * 3)
+        self.places = [UInt64](repeating: 0, count: maxQueryLength)
     }
 
     /// Ensures the buffers have sufficient capacity.
@@ -211,6 +220,26 @@ internal struct SmithWatermanState: Sendable {
         if queryCapacity < queryLength {
             queryCapacity = queryLength
             buffer = [Int32](repeating: 0, count: queryLength * 3)
+            places = [UInt64](repeating: 0, count: queryLength)
+        }
+    }
+
+    /// Provides access to what ``smithWatermanScoreShort(query:candidate:bonus:state:config:)`` needs.
+    @inlinable
+    mutating func withShortBuffers<R>(
+        _ body: (
+            _ places: UnsafeMutablePointer<UInt64>,
+            _ matches: UnsafeMutablePointer<Int32>,
+            _ bonuses: UnsafeMutablePointer<Int32>,
+            _ oldMatches: UnsafeMutablePointer<Int32>,
+            _ oldBonuses: UnsafeMutablePointer<Int32>
+        ) -> R
+    ) -> R {
+        places.withUnsafeMutableBufferPointer { places in
+            shortRows.withUnsafeMutableBufferPointer { rows in
+                let row = rows.baseAddress!
+                return body(places.baseAddress!, row, row + 64, row + 128, row + 192)
+            }
         }
     }
 }

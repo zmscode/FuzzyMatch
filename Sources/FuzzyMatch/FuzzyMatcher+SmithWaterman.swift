@@ -58,6 +58,33 @@ extension FuzzyMatcher {
             return nil
         }
 
+        let actualCandidateLength = lowercaseWithBonuses(
+            candidateUTF8, isASCII: candidateIsASCII, swConfig: swConfig, into: &candidateStorage
+        )
+        return scoreLowercased(
+            in: candidateStorage,
+            from: 0,
+            length: actualCandidateLength,
+            boundaryMask: computeBoundaryMaskCompressed(originalBytes: candidateUTF8, isASCII: candidateIsASCII),
+            against: query,
+            swConfig: swConfig,
+            smithWatermanState: &smithWatermanState,
+            wordInitials: &wordInitials
+        )
+    }
+
+    /// Everything about a candidate that is the same for every query.
+    ///
+    /// - Parameter candidateStorage: Needs room for the whole candidate already.
+    /// - Returns: How many bytes the candidate has once it is lowercased.
+    @inlinable
+    internal func lowercaseWithBonuses(
+        _ candidateUTF8: UnsafeBufferPointer<UInt8>,
+        isASCII candidateIsASCII: Bool,
+        swConfig: SmithWatermanConfig,
+        into candidateStorage: inout CandidateStorage
+    ) -> Int {
+        let candidateLength = candidateUTF8.count
         let sw = swConfig
         let bonusBoundaryVal = Int32(sw.bonusBoundary)
         let bonusBoundaryWhitespaceVal = Int32(sw.bonusBoundaryWhitespace)
@@ -80,7 +107,7 @@ extension FuzzyMatcher {
         // Use withMutableBuffers to bypass Array.subscript.modify coroutine overhead.
         // Each array subscript write normally goes through a yield-once coroutine with
         // bounds checking; UnsafeMutablePointer eliminates this for the O(n) merged pass.
-        let actualCandidateLength = candidateStorage.withMutableBuffers { bytesPtr, bonusPtr in
+        return candidateStorage.withMutableBuffers { bytesPtr, bonusPtr in
         if candidateIsASCII {
             // Fast path: ASCII-only
             var prevByte: UInt8 = 0
@@ -312,11 +339,31 @@ extension FuzzyMatcher {
         }
         }
 
+    }
+
+    /// Everything about a candidate that depends on the query.
+    ///
+    /// - Parameters:
+    ///   - start: Where the lowercased candidate starts in `candidateStorage`.
+    ///   - boundaryMask: Only worked out if it is needed.
+    @inlinable
+    internal func scoreLowercased(
+        in candidateStorage: CandidateStorage,
+        from start: Int,
+        length actualCandidateLength: Int,
+        boundaryMask candidateBoundaryMask: @autoclosure () -> UInt64,
+        against query: FuzzyQuery,
+        swConfig sw: SmithWatermanConfig,
+        smithWatermanState: inout SmithWatermanState,
+        wordInitials: inout [UInt8]
+    ) -> ScoredMatch? {
+        let queryLength = query.lowercased.count
+
         // Exact match early exit (before atom split so multi-word self-matches return .exact)
         if actualCandidateLength == queryLength {
             var isExact = true
             for i in 0..<queryLength {
-                if candidateStorage.bytes[i] != query.lowercased[i] {
+                if candidateStorage.bytes[start + i] != query.lowercased[i] {
                     isExact = false
                     break
                 }
@@ -326,7 +373,7 @@ extension FuzzyMatcher {
             }
         }
 
-        return candidateStorage.withReadBuffers(length: actualCandidateLength) { candidateSpan, bonusSpan in
+        return candidateStorage.withReadBuffers(from: start, length: actualCandidateLength) { candidateSpan, bonusSpan in
             return query.lowercased.withUnsafeBufferPointer { querySpan -> ScoredMatch? in
                 if query.atoms.count > 1 {
                     // Multi-atom path: score each word independently, AND semantics
@@ -383,7 +430,7 @@ extension FuzzyMatcher {
 
                 // Acronym fallback: compete with SW score for short queries (2-8 chars)
                 if queryLength >= 2 && queryLength <= 8 {
-                    let boundaryMask = computeBoundaryMaskCompressed(originalBytes: candidateUTF8, isASCII: candidateIsASCII)
+                    let boundaryMask = candidateBoundaryMask()
                     var wordCount = boundaryMask.nonzeroBitCount
                     if actualCandidateLength > 64 {
                         for i in 64..<actualCandidateLength {
@@ -400,7 +447,7 @@ extension FuzzyMatcher {
                         scoreAcronym(
                             querySpan: querySpan,
                             candidateSpan: candidateSpan,
-                            candidateUTF8: candidateUTF8,
+                            candidateUTF8: candidateSpan,
                             query: query,
                             candidateLength: actualCandidateLength,
                             acronymWeight: 1.0,

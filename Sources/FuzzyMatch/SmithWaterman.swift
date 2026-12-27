@@ -59,6 +59,15 @@ func smithWatermanScore(
 
     state.ensureCapacity(queryLen)
 
+    // A penalty below zero would let a gap start from nothing. Without that, nothing can be
+    // matched that isn't there in order, and most of the DP can be left out.
+    let gapsNeedMatches = config.penaltyGapStart >= 0 && config.penaltyGapExtend >= 0
+    if candidateLen <= 64, gapsNeedMatches {
+        return smithWatermanScoreShort(
+            query: query, candidate: candidate, bonus: bonus, state: &state, config: config
+        )
+    }
+
     let bonusBoundary = Int32(config.bonusBoundary)
     let bonusConsecutive = Int32(config.bonusConsecutive)
     let scoreMatch = Int32(config.scoreMatch)
@@ -82,9 +91,17 @@ func smithWatermanScore(
             buf[bonusOff + j] = 0
         }
 
+        // How many of the query's bytes have been found so far, in order. A later byte
+        // can't have a valid state yet, so its column is still zero and can be skipped.
+        // Everything before the first match, and any candidate that doesn't have the
+        // whole query in order, costs little more than this scan.
+        var reach = gapsNeedMatches ? 0 : queryLen
+
         // Forward pass: scan candidate positions, update DP rows in-place
         for i in 0..<candidateLen {
             let candidateChar = candidate[i]
+            if reach < queryLen && candidateChar == query[reach] { reach += 1 }
+            if reach == 0 { continue }
             let posBonus = bonus[i]
 
             // Scalar diagonal carries from previous j iteration
@@ -93,7 +110,7 @@ func smithWatermanScore(
             var diagBonus: Int32 = 0   // B[i-1, j-1] (carried consecutive bonus)
 
             // DP inner loop — left-to-right with scalar diagonal carry
-            for j in 0..<queryLen {
+            for j in 0..<reach {
                 // Save old values before overwriting (these are M[i-1,j], G[i-1,j], B[i-1,j])
                 let oldMatch = buf[matchOff + j]
                 let oldGap = buf[gapOff + j]
@@ -174,6 +191,139 @@ func smithWatermanScore(
 
         return bestScore
     }
+}
+
+/// The same score as the DP in ``smithWatermanScore(query:candidate:bonus:state:config:)``, for
+/// candidates of up to 64 bytes.
+///
+/// Nearly every cell of that DP is one where the bytes differ, and only carries a gap along. This
+/// goes from match to match instead. A bitmask for each of the query's bytes says where in the
+/// candidate it is, which also shows at once whether the whole query is there in order. Since every
+/// gap shrinks by the same amount with each byte, the best of those open is always the same one, so
+/// it can be compared once and then reduced by how far away it is.
+@inlinable
+func smithWatermanScoreShort(
+    query: UnsafeBufferPointer<UInt8>,
+    candidate: UnsafeBufferPointer<UInt8>,
+    bonus: UnsafeBufferPointer<Int32>,
+    state: inout SmithWatermanState,
+    config: SmithWatermanConfig
+) -> Int32 {
+    let bonusBoundary = Int32(config.bonusBoundary)
+    let bonusConsecutive = Int32(config.bonusConsecutive)
+    let scoreMatch = Int32(config.scoreMatch)
+    let penaltyGapStart = Int32(config.penaltyGapStart)
+    let penaltyGapExtend = Int32(config.penaltyGapExtend)
+    let firstCharMultiplier = Int32(config.bonusFirstCharMultiplier)
+    let queryLen = query.count
+
+    return state.withShortBuffers { places, matches, bonuses, oldMatches, oldBonuses in
+        // Where each of the query's bytes can be matched: after a match for the one before it…
+        var allowed = ~UInt64(0)
+        for j in 0..<queryLen {
+            let found = bitmask(of: query[j], in: candidate) & allowed
+            if found == 0 { return 0 }
+            places[j] = found
+            allowed = ~UInt64(0) << (found.trailingZeroBitCount + 1)
+        }
+        // …and before one for the next.
+        for j in stride(from: queryLen - 2, through: 0, by: -1) {
+            places[j] &= (UInt64(1) << (63 - places[j + 1].leadingZeroBitCount)) - 1
+        }
+
+        var matches = matches, bonuses = bonuses
+        var oldMatches = oldMatches, oldBonuses = oldBonuses
+        var left = places[0]
+        while left != 0 {
+            let i = left.trailingZeroBitCount
+            left &= left - 1
+            matches[i] = scoreMatch + bonus[i] * firstCharMultiplier
+            bonuses[i] = bonus[i]  // start consecutive run with this bonus
+        }
+
+        for j in 1..<queryLen {
+            swap(&matches, &oldMatches)
+            swap(&bonuses, &oldBonuses)
+            let oldPlaces = places[j - 1]
+            // The matches before this one that no gap has started from yet.
+            var unopened = oldPlaces
+            // What the best gap would be at the start of the candidate.
+            var bestGap = Int32.min / 2
+            left = places[j]
+            while left != 0 {
+                let i = left.trailingZeroBitCount
+                left &= left - 1
+                while unopened != 0, unopened.trailingZeroBitCount + 1 < i {
+                    let start = unopened.trailingZeroBitCount
+                    unopened &= unopened - 1
+                    bestGap = max(
+                        bestGap, oldMatches[start] - penaltyGapStart + penaltyGapExtend * Int32(start + 2)
+                    )
+                }
+
+                let posBonus = bonus[i]
+                var newMatch: Int32 = 0
+                var newBonus: Int32 = 0
+
+                // Consecutive match path, as in the full DP
+                if i > 0, oldPlaces & (1 << (i - 1)) != 0, oldMatches[i - 1] > 0 {
+                    var carriedBonus = max(oldBonuses[i - 1], bonusConsecutive)
+                    if posBonus >= bonusBoundary && posBonus > carriedBonus {
+                        carriedBonus = posBonus
+                    }
+                    let fromConsecutive = oldMatches[i - 1] + scoreMatch + max(carriedBonus, posBonus)
+                    if fromConsecutive > newMatch {
+                        newMatch = fromConsecutive
+                        newBonus = carriedBonus
+                    }
+                }
+
+                // Gap-to-match path
+                let gap = bestGap - penaltyGapExtend * Int32(i)
+                if gap > 0 {
+                    let fromGap = gap + scoreMatch + posBonus
+                    if fromGap > newMatch {
+                        newMatch = fromGap
+                        newBonus = posBonus
+                    }
+                }
+                matches[i] = newMatch
+                bonuses[i] = newBonus
+            }
+        }
+
+        var bestScore: Int32 = 0
+        left = places[queryLen - 1]
+        while left != 0 {
+            bestScore = max(bestScore, matches[left.trailingZeroBitCount])
+            left &= left - 1
+        }
+        return bestScore
+    }
+}
+
+/// Which of up to 64 bytes are the one given, with the first in the lowest bit.
+@inlinable
+func bitmask(of byte: UInt8, in bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
+    let ones: UInt64 = 0x0101_0101_0101_0101
+    let low: UInt64 = 0x7F7F_7F7F_7F7F_7F7F
+    let pattern = ones &* UInt64(byte)
+    let raw = UnsafeRawBufferPointer(bytes)
+    var mask: UInt64 = 0
+    var i = 0
+    while i + 8 <= bytes.count {
+        // Eight at a time: a byte that is the same becomes zero, and then has its top bit set.
+        let word = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: i, as: UInt64.self)) ^ pattern
+        let same = ~(((word & low) &+ low) | word | low)
+        // The multiplication gathers those eight bits in the top byte.
+        mask |= (((same >> 7) &* 0x0102_0408_1020_4080) >> 56) << i
+        i += 8
+    }
+    while i < bytes.count {
+        if bytes[i] == byte { mask |= 1 << i }
+        i += 1
+    }
+    return mask
 }
 
 /// Computes the position bonus for a multi-byte character in the merged lowercase+bonus pass.

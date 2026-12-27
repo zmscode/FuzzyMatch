@@ -71,6 +71,10 @@
 /// ### High-Performance Scoring
 /// - ``score(_:against:buffer:)``
 ///
+/// ### Searching the Same List Again and Again
+/// - ``prepare(candidates:)``
+/// - ``score(_:at:against:buffer:)``
+///
 /// ### Convenience Scoring
 /// - ``score(_:against:)``
 /// - ``topMatches(_:against:limit:)-(_,FuzzyQuery,_)``
@@ -940,15 +944,16 @@ public struct FuzzyMatcher: Sendable {
 
         // Extract word-initial characters from the lowercased candidate
         var initialCount = 0
-        let limit = min(candidateLength, 64)
-        for i in 0..<limit {
-            if (state.boundaryMask & (1 << i)) != 0 {
-                if initialCount >= wordInitials.count {
-                    wordInitials.append(contentsOf: repeatElement(UInt8(0), count: wordInitials.count))
-                }
-                wordInitials[initialCount] = candidateSpan[i]
-                initialCount += 1
+        var boundaries = state.boundaryMask
+        while boundaries != 0 {
+            let i = boundaries.trailingZeroBitCount
+            boundaries &= boundaries - 1
+            guard i < candidateLength else { break }
+            if initialCount >= wordInitials.count {
+                wordInitials.append(contentsOf: repeatElement(UInt8(0), count: wordInitials.count))
             }
+            wordInitials[initialCount] = candidateSpan[i]
+            initialCount += 1
         }
         if candidateLength > 64 {
             for i in 64..<candidateLength {
